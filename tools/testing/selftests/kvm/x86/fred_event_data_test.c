@@ -48,9 +48,12 @@ void fred_entry_from_kernel(struct fred_stack *stack)
 {
 	/*
 	 * Fetch event_data (after migration) pushed in the FRED stack frame
-	 * and report back to the host to verify.
+	 * and report back to the host to verify.  Also report whether the
+	 * event was an NMI, so that tests which inject several kinds of event
+	 * can tell the resulting stack frames apart.
 	 */
-	GUEST_SYNC2(stack->event_data, !!(stack->ssx & FRED_SSX_NESTED));
+	GUEST_SYNC3(stack->event_data, !!(stack->ssx & FRED_SSX_NESTED),
+		    !!(stack->ssx & FRED_SSX_NMI));
 }
 
 asm(".pushsection .text\n"
@@ -244,13 +247,186 @@ static void test_migration(bool is_nested)
 	kvm_vm_free(vm);
 }
 
+/*
+ * Event data that KVM should hand to the guest for an injected #PF, i.e. the
+ * faulting linear address.  Page aligned and canonical, but deliberately not
+ * an address the guest has mapped; the #PF is stuffed by userspace, so the
+ * guest never dereferences it.
+ */
+#define INJECTED_PF_EVENT_DATA	0x123456789000ul
+
+static void inject_pending_pf(struct kvm_vcpu *vcpu, u64 payload)
+{
+	struct kvm_vcpu_events events;
+
+	vcpu_events_get(vcpu, &events);
+
+	events.flags |= KVM_VCPUEVENT_VALID_PAYLOAD;
+	events.exception.injected = 0;
+	events.exception.pending = 1;
+	events.exception.nr = PF_VECTOR;
+	events.exception.has_error_code = 1;
+	events.exception.error_code = 0;
+	events.exception_has_payload = 1;
+	events.exception_payload = payload;
+
+	vcpu_events_set(vcpu, &events);
+}
+
+static void inject_pending_nmi(struct kvm_vcpu *vcpu)
+{
+	struct kvm_vcpu_events events;
+
+	vcpu_events_get(vcpu, &events);
+
+	events.flags |= KVM_VCPUEVENT_VALID_NMI_PENDING;
+	events.nmi.pending = 1;
+	events.nmi.masked = 0;
+
+	vcpu_events_set(vcpu, &events);
+}
+
+/* Consume the FRED stack frame reported by fred_entry_from_kernel(). */
+static void expect_fred_frame(struct kvm_vcpu *vcpu, bool is_nmi,
+			      u64 event_data, const char *what)
+{
+	struct ucall uc;
+
+	vcpu_run(vcpu);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_IO);
+
+	switch (get_ucall(vcpu, &uc)) {
+	case UCALL_ABORT:
+		REPORT_GUEST_ASSERT(uc);
+		break;
+	case UCALL_SYNC:
+		TEST_ASSERT(uc.args[2] == is_nmi,
+			    "%s: expected %s stack frame, got %s",
+			    what, is_nmi ? "an NMI" : "an exception",
+			    uc.args[2] ? "an NMI" : "an exception");
+		TEST_ASSERT(uc.args[0] == event_data,
+			    "%s: wrong FRED event data, expected 0x%lx, got 0x%lx",
+			    what, (unsigned long)event_data,
+			    (unsigned long)uc.args[0]);
+		break;
+	default:
+		TEST_FAIL("%s: unexpected ucall %lu", what, uc.cmd);
+	}
+}
+
+static void guest_code_injected_events(void)
+{
+	wrmsr(MSR_IA32_FRED_CONFIG,
+	      FRED_CONFIG_ENTRYPOINT(asm_fred_entrypoint));
+
+	/*
+	 * Deliver every event on the current stack: the guest runs in ring 0
+	 * at stack level 0 throughout, so FRED event delivery with a target
+	 * stack level of 0 doesn't switch stacks and needs no extra mapping.
+	 * The RSPs are still primed with a valid stack so that a stray event
+	 * at a higher level doesn't triple fault.
+	 */
+	wrmsr(MSR_IA32_FRED_STKLVLS, 0);
+	wrmsr(MSR_IA32_FRED_RSP1, FRED_VALID_RSP);
+	wrmsr(MSR_IA32_FRED_RSP2, FRED_VALID_RSP);
+	wrmsr(MSR_IA32_FRED_RSP3, FRED_VALID_RSP);
+
+	set_cr4(get_cr4() | X86_CR4_FRED);
+
+	/* The host injects a #PF with non-zero event data at this point. */
+	GUEST_SYNC(true);
+
+	/* And an NMI here, whose event data must be zero. */
+	GUEST_SYNC(true);
+
+	GUEST_DONE();
+}
+
+/*
+ * FRED event delivery of an event injected by VM entry always takes the event
+ * data from the injected-event data VMCS field, for *every* injected event, not
+ * just the exceptions that define event data.  Per the FRED spec, section
+ * 11.5.4:
+ *
+ *   For an event injected by VM entry, the event data saved is the value of the
+ *   injected-event-data field in the VMCS.  This value is used instead of what
+ *   is specified in Section 5.2.1 and is done for all injected events.
+ *
+ * and section 5.2.1 requires zero for anything other than #PF, #DB, #NM due to
+ * extended feature disable, and NMI on a processor with NMI-source reporting:
+ *
+ *   For any other event, the event data are not currently defined and will be
+ *   zero until they are.
+ *
+ * So verify that the event data of an injected NMI is zero even when the
+ * immediately preceding injected event left a non-zero value behind.
+ */
+static void test_injected_event_data(void)
+{
+	struct kvm_vcpu *vcpu;
+	struct kvm_vm *vm;
+
+	vm = __vm_create_with_vcpus(VM_SHAPE(VM_MODE_PXXVYY_4K), 1, 0,
+				    guest_code_injected_events, &vcpu);
+	vm_enable_cap(vm, KVM_CAP_X86_FRED_EVENT, 1);
+	vm_enable_cap(vm, KVM_CAP_EXCEPTION_PAYLOAD, -2ul);
+
+	run_until_true(vcpu);
+	inject_pending_pf(vcpu, INJECTED_PF_EVENT_DATA);
+	expect_fred_frame(vcpu, false, INJECTED_PF_EVENT_DATA, "injected #PF");
+
+	run_until_true(vcpu);
+	inject_pending_nmi(vcpu);
+	expect_fred_frame(vcpu, true, 0, "injected NMI");
+
+	vcpu_run(vcpu);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_IO);
+	TEST_ASSERT_EQ(get_ucall(vcpu, NULL), UCALL_DONE);
+
+	kvm_vm_free(vm);
+}
+
+/*
+ * FRED event context is only save/restore-able if KVM can virtualize FRED, so
+ * verify that KVM advertises and accepts KVM_CAP_X86_FRED_EVENT if and only if
+ * FRED is supported.  Note, the capability is gated on KVM's FRED support, not
+ * on the vCPU model, i.e. can't be tested by hiding FRED from the guest.
+ */
+static void test_fred_event_cap(void)
+{
+	bool fred_supported = kvm_cpu_has(X86_FEATURE_FRED);
+	struct kvm_vm *vm;
+	int r;
+
+	TEST_ASSERT(!!kvm_has_cap(KVM_CAP_X86_FRED_EVENT) == fred_supported,
+		    "KVM_CAP_X86_FRED_EVENT %sadvertised, but FRED is %ssupported",
+		    kvm_has_cap(KVM_CAP_X86_FRED_EVENT) ? "" : "not ",
+		    fred_supported ? "" : "not ");
+
+	vm = vm_create_barebones();
+
+	r = __vm_enable_cap(vm, KVM_CAP_X86_FRED_EVENT, 1);
+	if (fred_supported)
+		TEST_ASSERT(!r, "Enabling KVM_CAP_X86_FRED_EVENT failed, r = %d, errno = %d",
+			    r, errno);
+	else
+		TEST_ASSERT(r < 0 && errno == EINVAL,
+			    "Enabling KVM_CAP_X86_FRED_EVENT without FRED should fail with EINVAL, r = %d, errno = %d",
+			    r, errno);
+
+	kvm_vm_free(vm);
+}
+
 int main(int argc, char *argv[])
 {
+	test_fred_event_cap();
+
 	TEST_REQUIRE(kvm_cpu_has(X86_FEATURE_FRED));
 	TEST_REQUIRE(kvm_has_cap(KVM_CAP_X86_FRED_EVENT));
 
 	test_migration(false);
 	test_migration(true);
+	test_injected_event_data();
 
 	return 0;
 }
